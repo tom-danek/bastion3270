@@ -40,3 +40,11 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
 OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
 ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-------------------------------------------------------------------------------
+Project Wycheproof test vectors — Apache License 2.0
+-------------------------------------------------------------------------------
+The test data in crates/bastion3270-net/tests/data/wycheproof/ is copied unchanged from
+Project Wycheproof (https://github.com/C2SP/wycheproof), licensed under the Apache License,
+Version 2.0 (the same licence as bastion3270, see LICENSE). It is used by the tests only and
+is not part of any binary.

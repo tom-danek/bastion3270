@@ -308,6 +308,7 @@ dependencies = [
  "rustls-pki-types",
  "security-framework",
  "serde",
+ "serde_json",
  "sha2",
  "tokio",
  "tokio-rustls",
