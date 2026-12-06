@@ -749,20 +749,30 @@ import { closedMessage, errorMessage, reconnectDelay } from "./status.js";
   /**
    * Fits the screen into the window: the space below the canvas's top edge, minus the status
    * line, banner and key bar under it. The zoom of `Ctrl +` / `Ctrl -` scales on top.
+   *
+   * The status line is one line in the screen's font, so its height is computed for each font
+   * `fitCell` tries. Measured, it would have the font it has now (and before the first screen
+   * no text at all), and the page could end up taller than the window.
    */
   function layout() {
     const s = screen();
     if (!s) return;
     const term = $("terminal");
-    const under = ["oia", "banner", "keybar"]
+    const oia = $("oia");
+    const st = getComputedStyle(oia);
+    const lineHeight = parseFloat(st.lineHeight) / parseFloat(st.fontSize);
+    const frame = ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth"]
+      .reduce((sum, p) => sum + parseFloat(st[p]), 0);
+    const statusLine = (font) => Math.ceil(font * lineHeight + frame) + 6;
+    const under = ["banner", "keybar"]
       .map((id) => $(id))
       .filter((el) => !el.hidden)
       .reduce((sum, el) => sum + el.offsetHeight + 6, 0);
     const top = canvas.getBoundingClientRect().top;
     const availW = term.clientWidth - 4;
     const availH = window.innerHeight - top - under - 16;
-    state.cell = fitCell(availW, availH, s.rows, s.cols, state.metrics, state.zoom);
-    $("oia").style.fontSize = state.cell.font + "px";
+    state.cell = fitCell(availW, availH, s.rows, s.cols, state.metrics, state.zoom, statusLine);
+    oia.style.fontSize = state.cell.font + "px";
     render();
   }
 

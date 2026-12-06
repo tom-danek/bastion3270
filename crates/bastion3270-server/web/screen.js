@@ -153,9 +153,11 @@ export const MAX_ZOOM = 8;
  * `MIN_FONT`..`MAX_FONT`. With zoom > 0 the screen may be larger than the area (it scrolls).
  *
  * @param {{w: number, ascent: number, descent: number}} m  glyph metrics at a 100 px font
+ * @param {(font: number) => number} [below]  height of what is set in the screen's font under
+ *   it (the status line), for a font size; it shares `availH` with the screen
  * @returns {{font: number, w: number, h: number, ascent: number}}  `ascent` = baseline offset
  */
-export function fitCell(availW, availH, rows, cols, m, zoom) {
+export function fitCell(availW, availH, rows, cols, m, zoom, below = () => 0) {
   const cell = (font) => {
     const glyph = ((m.ascent + m.descent) * font) / 100;
     const h = Math.ceil(glyph * 1.2);
@@ -169,7 +171,7 @@ export function fitCell(availW, availH, rows, cols, m, zoom) {
   let font = MAX_FONT;
   while (font > MIN_FONT) {
     const c = cell(font);
-    if (c.w * cols <= availW && c.h * rows <= availH) break;
+    if (c.w * cols <= availW && c.h * rows + below(font) <= availH) break;
     font -= 1;
   }
   const z = Math.min(Math.max(Math.trunc(zoom) || 0, MIN_ZOOM), MAX_ZOOM);

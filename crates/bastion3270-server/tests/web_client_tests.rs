@@ -1198,6 +1198,12 @@ async fn fit_cell_finds_the_largest_font_that_fits() {
                     clamped: m.fitCell(1000, 600, 24, 80, mt, 99).font
                         === m.fitCell(1000, 600, 24, 80, mt, m.MAX_ZOOM).font,
                     baseline: a.ascent > 0 && a.ascent < a.h,
+                    // Height-bound: a status line of 2 px per font pixel needs a smaller font.
+                    statusLine: (() => {
+                        const plain = m.fitCell(1000, 500, 24, 80, mt, 0);
+                        const c = m.fitCell(1000, 500, 24, 80, mt, 0, (font) => 2 * font);
+                        return c.h * 24 + 2 * c.font <= 500 && c.font < plain.font;
+                    })(),
                 };
             }",
         )
@@ -1205,7 +1211,7 @@ async fn fit_cell_finds_the_largest_font_that_fits() {
         assert_eq!(
             r,
             json!({"fits": true, "largest": true, "model5": true, "tiny": 8,
-                   "zoomed": true, "clamped": true, "baseline": true})
+                   "zoomed": true, "clamped": true, "baseline": true, "statusLine": true})
         );
     })
     .await;
