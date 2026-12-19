@@ -1,0 +1,134 @@
+# Daily check of the locked dependencies (the workspace and the fuzz targets) against the RustSec
+# advisory database, with the policy of deny.toml (vulnerabilities, yanked crates, ...). Most
+# findings are fixed by a compatible lockfile update, so the workflow makes it
+# (tools/advisory-update.sh) and:
+#
+# * when the update clears every finding, proposes the lockfiles as a pull request from the
+#   `deps/security` branch and starts the full ci workflow on it (a pull request opened with the
+#   workflow token starts no workflow by itself);
+# * when findings remain (a new major version, a replacement or a documented exception in
+#   deny.toml is needed), opens an issue, or updates the open one, with the report.
+#
+# The check runs with a read-only token. Only the `propose` job may write (the branch, the pull
+# request, the issue, the start of ci), and it runs no Rust code. Started by hand: Actions →
+# advisories → Run workflow.
+name: advisories
+
+on:
+  schedule:
+    - cron: "23 4 * * *"   # daily 04:23 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: advisories
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      result: ${{ steps.update.outputs.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      # Keeps the cargo-deny binary between runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo install --locked cargo-deny --version 0.20.2
+      - name: Check and update the lockfiles
+        id: update
+        run: |
+          mkdir -p "$RUNNER_TEMP/out/fuzz"
+          status=0
+          tools/advisory-update.sh "$RUNNER_TEMP/out/report.md" || status=$?
+          cat "$RUNNER_TEMP/out/report.md" >> "$GITHUB_STEP_SUMMARY"
+          case $status in
+            0) echo "result=clean" >> "$GITHUB_OUTPUT" ;;
+            10) echo "result=fixed" >> "$GITHUB_OUTPUT" ;;
+            11) echo "result=unfixed" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+          cp Cargo.lock "$RUNNER_TEMP/out/"
+          cp fuzz/Cargo.lock "$RUNNER_TEMP/out/fuzz/"
+      - if: steps.update.outputs.result != 'clean'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: advisories
+          path: ${{ runner.temp }}/out/
+
+  propose:
+    needs: check
+    if: needs.check.outputs.result == 'fixed' || needs.check.outputs.result == 'unfixed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write        # push the deps/security branch
+      pull-requests: write   # open or update the pull request
+      issues: write          # report findings without a compatible update
+      actions: write         # start ci on the branch
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: deps/security
+      RESULT: ${{ needs.check.outputs.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      # The job pushes the branch, so the checkout keeps its credentials.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: advisories
+          path: ${{ runner.temp }}/out
+      - name: Open or update the pull request or issue
+        run: |
+          report="$RUNNER_TEMP/out/report.md"
+          crates=$(sed -n '1s/^Affected crates: //p' "$report")
+          { cat "$report"; echo; echo "Found by the [advisories workflow]($RUN_URL)."; } > "$RUNNER_TEMP/body.md"
+
+          if [ "$RESULT" = unfixed ]; then
+            title="Security advisories without a compatible update"
+            issue=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+            if [ -n "$issue" ]; then
+              gh issue edit "$issue" --body-file "$RUNNER_TEMP/body.md"
+            else
+              gh issue create --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            fi
+            echo "::warning::Findings without a compatible update ($crates), see the issue."
+            exit 0
+          fi
+
+          cp "$RUNNER_TEMP/out/Cargo.lock" Cargo.lock
+          cp "$RUNNER_TEMP/out/fuzz/Cargo.lock" fuzz/Cargo.lock
+          # The open pull request already proposes these lockfiles: nothing to do.
+          if git fetch -q origin "$BRANCH" 2>/dev/null \
+              && git diff --quiet FETCH_HEAD -- Cargo.lock fuzz/Cargo.lock; then
+            echo "::notice::The pull request from $BRANCH already has these lockfiles."
+            exit 0
+          fi
+          title="deps: security update ($crates)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -q -C "$BRANCH"
+          git add Cargo.lock fuzz/Cargo.lock
+          git commit -q -F - <<EOF
+          $title
+
+          $(cat "$report")
+          EOF
+          git push -q --force origin "$BRANCH"
+          pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          gh workflow run ci.yml --ref "$BRANCH"

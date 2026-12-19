@@ -5,10 +5,11 @@
 #   formatting, clippy, tests (incl. property tests), supply-chain policy and the web client
 #   tests in Chrome and Firefox; the tests of the desktop client's crates on Windows and macOS;
 #   a build with the oldest supported Rust (`rust-version` in Cargo.toml).
-# * Weekly: the advisory check, so a vulnerability published between pushes is noticed, and a
-#   short fuzzing run per target.
+# * Weekly: a short fuzzing run per target.
 # * On demand (Actions → ci → Run workflow, e.g. before a release): additionally Edge and the
 #   fuzzing run. Long fuzzing campaigns run locally (`fuzz/campaign.sh`).
+# Security advisories and yanked crates are not checked here, because they appear without a change
+# in this repository: advisories.yml checks them daily, release.yml before a release.
 # The container build has its own workflow (container.yml).
 name: ci
 
@@ -72,10 +73,10 @@ jobs:
           cargo run --locked -q -p bastion3270-server -- --check-config docker/bastion3270-server.toml
           python3 -c "import sys, yaml; print(yaml.safe_load(open('deploy/k8s/configmap.yaml'))['data']['bastion3270-server.toml'])" > "$RUNNER_TEMP/configmap.toml"
           cargo run --locked -q -p bastion3270-server -- --check-config "$RUNNER_TEMP/configmap.toml"
-      - name: Supply-chain policy
+      - name: Supply-chain policy (licences, bans, sources)
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
-          command: check
+          command: check bans licenses sources
       # The runner image ships each browser with its driver (`$<BROWSER>WEBDRIVER` is the
       # directory of the driver binary).
       - name: Web client tests (Chrome, Firefox)
@@ -135,19 +136,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build with Rust ${{ steps.msrv.outputs.version }}
         run: cargo check --locked --workspace
-
-  advisories:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Security advisories (RustSec)
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          command: check advisories
 
   web-edge:
     if: github.event_name == 'workflow_dispatch'

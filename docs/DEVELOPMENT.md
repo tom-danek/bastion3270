@@ -262,15 +262,26 @@ cargo cyclonedx -f json --spec-version 1.5 --describe binaries --no-build-deps \
 ```
 
 **CI** (`.github/workflows/ci.yml`) runs on every push to `main` and every pull request that
-changes more than documentation: format, clippy, tests, `cargo deny` and the web client tests in
-Chrome and Firefox; the tests of the desktop client's crates on Windows and macOS; and a build
-with the oldest supported Rust (the `rust-version` in `Cargo.toml`). Weekly it checks the
-security advisories and runs every fuzz target for 60 seconds. Started by hand (Actions → ci →
-Run workflow, e.g. before a release) it also runs the web client tests in Edge and the fuzz
-targets. Long fuzzing campaigns (`fuzz/campaign.sh`) run locally. The container image is built
-and started with the example configuration by `.github/workflows/container.yml` whenever the
-Dockerfile, `.dockerignore` or `Cargo.lock` changes. Actions are pinned to commit SHAs, the
-workflow token is read-only and every job has a time limit.
+changes more than documentation: format, clippy, tests, `cargo deny` (licences, bans, sources) and
+the web client tests in Chrome and Firefox; the tests of the desktop client's crates on Windows
+and macOS; and a build with the oldest supported Rust (the `rust-version` in `Cargo.toml`). Weekly
+it runs every fuzz target for 60 seconds. Started by hand (Actions → ci → Run workflow, e.g.
+before a release) it also runs the web client tests in Edge and the fuzz targets. Long fuzzing
+campaigns (`fuzz/campaign.sh`) run locally. The container image is built and started with the
+example configuration by `.github/workflows/container.yml` whenever the Dockerfile,
+`.dockerignore` or `Cargo.lock` changes.
+
+**Security advisories** and yanked crates appear without a change in this repository, so ci does
+not check them. `.github/workflows/advisories.yml` does so daily, for both lockfiles (the
+workspace and the fuzz targets), and the release workflow stops on a finding before it builds.
+`tools/advisory-update.sh` updates each affected crate within the version requirements
+(`cargo update --recursive`, which also updates the crate's own dependencies). When that clears
+every finding, the workflow opens a pull request from the `deps/security` branch and starts ci
+on it; otherwise it opens an issue with the report. The script also runs locally and leaves the
+updated lockfiles uncommitted.
+
+Actions are pinned to commit SHAs, the workflow token is read-only (only the job that opens the
+advisory pull request or issue may write) and every job has a time limit.
 
 **Releases** (`.github/workflows/release.yml`) are built only from a version tag, never from a
 normal push. The tag must match the workspace version in `Cargo.toml`, and the image tag in
