@@ -429,6 +429,23 @@ fn profile_form(ui: &mut Ui, profile: &mut SavedProfile) {
             .on_hover_text("Optional: the LU the host should assign to this terminal");
         optional_text(ui, &mut connection.lu_name);
         ui.end_row();
+
+        ui.label("Idle timeout").on_hover_text(
+            "Minutes of inactivity before the client closes the connection \
+             (keep above the host's own TSO/ISPF timeout, e.g. 60 min)",
+        );
+        let mut idle_minutes = (connection.idle_timeout_ms / 60_000).max(1);
+        if ui
+            .add(
+                egui::DragValue::new(&mut idle_minutes)
+                    .range(1..=1440)
+                    .suffix(" min"),
+            )
+            .changed()
+        {
+            connection.idle_timeout_ms = idle_minutes.saturating_mul(60_000);
+        }
+        ui.end_row();
     });
 
     section(ui, "Encryption", |ui| {

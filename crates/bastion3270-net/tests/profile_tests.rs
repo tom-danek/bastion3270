@@ -44,6 +44,10 @@ fn test_default_profile_values() {
     assert_eq!(profile.codepage, DEFAULT_CODEPAGE);
     assert_eq!(profile.connect_timeout_ms, DEFAULT_CONNECT_TIMEOUT_MS);
     assert_eq!(profile.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS);
+    assert!(
+        profile.idle_timeout_ms >= 30 * 60 * 1000,
+        "default idle timeout must stay above typical 20-30 min TSO idle logoff"
+    );
     assert_eq!(profile.channel_capacity, DEFAULT_CHANNEL_CAPACITY);
 
     assert!(profile.validate().is_ok());

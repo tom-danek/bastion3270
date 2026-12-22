@@ -173,7 +173,7 @@ Shared by gateway profiles (`[profiles.connection]`) and desktop profiles.
 | `blank_fill` | `true` | Typing after empty positions of a field turns them into spaces (x3270 `blankFill`). |
 | `connect_timeout_ms` | `10000` | TCP connect and TLS handshake. |
 | `negotiation_timeout_ms` | `30000` | From connect until the Telnet negotiation is complete. |
-| `idle_timeout_ms` | `60000` | Host silence before the connection counts as dead; set it above the host's own idle logoff (e.g. `1800000` for TSO). |
+| `idle_timeout_ms` | `3600000` | Host silence before the connection counts as dead (default 60 min, comfortably above typical 20–30 min TSO idle logoff timers). |
 | `write_timeout_ms` | `30000` | One write to the host; a host that stops reading ends the session. |
 | `channel_capacity` | `128` | Internal queue length per session (1–4096); rarely changed. |
 

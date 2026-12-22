@@ -23,8 +23,12 @@ pub const DEFAULT_EXTENDED: bool = true;
 pub const DEFAULT_CODEPAGE: &str = "cp037";
 /// Corporate default connection timeout in milliseconds (10 seconds).
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000;
-/// Corporate default inactivity silence timeout in milliseconds (60 seconds).
-pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
+/// Corporate default inactivity silence timeout in milliseconds (60 minutes).
+///
+/// Interactive 3270 sessions (TSO, ISPF, CICS) stay silent while the operator reads a screen;
+/// keeping this comfortably above typical host idle-logoff timers (20–30 minutes) avoids
+/// premature client-side disconnects while still cleaning up dead connections.
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 3_600_000;
 /// Default deadline for one write to the host in milliseconds (30 seconds).
 pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
 /// Default deadline from connect to completed Telnet negotiation in milliseconds (30 seconds).
