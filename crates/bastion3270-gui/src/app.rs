@@ -198,7 +198,7 @@ impl Bastion3270GuiApp {
             oia: OiaStatusModel::default(),
             bridge,
             profile_manager: None,
-            show_keypad_bar: true,
+            show_keypad_bar: false,
             keypad_shift_pf13_24: false,
             status_message: None,
             show_about: false,
@@ -478,9 +478,15 @@ impl Bastion3270GuiApp {
             alarm_until: None,
             has_unread: false,
         };
+        let was_single = self.tabs.len() == 1;
         let new_idx = self.tabs.len();
         self.tabs.push(Some(tab));
-        self.switch_tab(new_idx)
+        let switched = self.switch_tab(new_idx);
+        if was_single {
+            // The tab bar becomes visible at 2+ tabs; refit the window so the canvas keeps its size.
+            self.resize_window_to_terminal = true;
+        }
+        switched
     }
 
     /// Switches the active view to tab `target`, preserving the previous tab's live session in
@@ -544,6 +550,10 @@ impl Bastion3270GuiApp {
         let _removed = self.tabs.remove(index);
         if index < self.active_tab {
             self.active_tab = self.active_tab.saturating_sub(1);
+        }
+        if self.tabs.len() == 1 {
+            // The tab bar hides again when down to one tab; refit the window cleanly.
+            self.resize_window_to_terminal = true;
         }
         true
     }
@@ -959,7 +969,7 @@ impl Bastion3270GuiApp {
             self.capture_keyboard_events(ctx);
         }
 
-        // Menu bar, toolbar, and session tab bar
+        // Menu bar, toolbar, and session tab bar (shown only when 2+ tabs are open)
         let win_id = self.window_id;
         Panel::top(egui::Id::unique(("bastion3270_menu_bar", win_id))).show(ui, |ui| {
             self.render_menu_bar(ui);
@@ -967,9 +977,11 @@ impl Bastion3270GuiApp {
         Panel::top(egui::Id::unique(("bastion3270_top_toolbar", win_id))).show(ui, |ui| {
             self.render_top_toolbar(ui);
         });
-        Panel::top(egui::Id::unique(("bastion3270_tab_bar", win_id))).show(ui, |ui| {
-            self.render_tab_bar(ui);
-        });
+        if self.tabs.len() > 1 {
+            Panel::top(egui::Id::unique(("bastion3270_tab_bar", win_id))).show(ui, |ui| {
+                self.render_tab_bar(ui);
+            });
+        }
 
         // Optional 3270 function keypad toolbar
         if self.show_keypad_bar {
@@ -1423,6 +1435,18 @@ impl Bastion3270GuiApp {
                 .clicked()
             {
                 self.open_new_window();
+            }
+            let new_tab_shortcut = ui
+                .ctx()
+                .format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::T));
+            if ui
+                .add_enabled(self.tabs.len() < MAX_TABS, egui::Button::new("+ New Tab"))
+                .on_hover_text(format!(
+                    "Open a new session tab in this window ({new_tab_shortcut})"
+                ))
+                .clicked()
+            {
+                self.new_tab();
             }
         });
     }
@@ -2416,6 +2440,7 @@ mod tests {
     #[test]
     fn tabs_preserve_independent_state_and_enforce_bounds() {
         let mut app = Bastion3270GuiApp::new().expect("gui app");
+        assert!(!app.show_keypad_bar, "keypad should be hidden by default");
         assert_eq!(app.tab_count(), 1);
         assert_eq!(app.active_tab_index(), 0);
         // Cannot close the last remaining tab.
