@@ -961,7 +961,11 @@ impl Bastion3270GuiApp {
         // does not steal `Tab` to cycle focus across toolbar/keypad buttons.
         // Only the focused OS window processes keyboard input, so typing in one window never
         // leaks into another.
-        let canvas_id = egui::Id::unique((TERMINAL_CANVAS_ID, self.window_id));
+        let canvas_id = if self.window_id == 0 {
+            egui::Id::unique(TERMINAL_CANVAS_ID)
+        } else {
+            egui::Id::unique((TERMINAL_CANVAS_ID, self.window_id))
+        };
         let window_focused = ui.input(|i| i.focused);
         let profile_text_input_focused =
             self.profile_manager.is_some() && ctx.egui_wants_keyboard_input();
@@ -1015,11 +1019,7 @@ impl Bastion3270GuiApp {
 
         // Central Terminal Canvas
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(self.theme.screen_bg())
-                    .inner_margin(6.0),
-            )
+            .frame(egui::Frame::NONE.fill(self.theme.screen_bg()))
             .show(ui, |ui| {
                 self.sync_window_and_font_size(ctx, ui);
 
@@ -1359,12 +1359,8 @@ impl Bastion3270GuiApp {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn render_top_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("bastion3270").strong().monospace());
-            ui.separator();
-
             // Profile selector ComboBox
             let current_name = self
                 .catalog

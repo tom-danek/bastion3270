@@ -146,13 +146,17 @@ pub fn measure_cell_size(ui: &mut Ui, font_size_pt: f32) -> (f32, f32) {
     (cell_width, cell_height)
 }
 
+/// Padding (in logical pixels) around each side of the 3270 terminal grid inside the canvas.
+const CANVAS_PADDING_PX: f32 = 2.0;
+
 /// Computes the exact canvas size in pixels needed to display a `rows × cols` terminal
-/// at `font_size_pt` (including the 8 px bezel padding).
+/// at `font_size_pt` (including the 2 px margin on each side).
 pub fn desired_canvas_size(ui: &mut Ui, font_size_pt: f32, rows: u16, cols: u16) -> Vec2 {
     let (cell_width, cell_height) = measure_cell_size(ui, font_size_pt);
+    let pad = CANVAS_PADDING_PX * 2.0;
     Vec2::new(
-        (cell_width * f32::from(cols.max(1)) + 8.0).ceil(),
-        (cell_height * f32::from(rows.max(1)) + 8.0).ceil(),
+        (cell_width * f32::from(cols.max(1)) + pad).ceil(),
+        (cell_height * f32::from(rows.max(1)) + pad).ceil(),
     )
 }
 
@@ -168,8 +172,9 @@ pub fn font_size_for_resize(
 ) -> f32 {
     let rows_f = f32::from(rows.max(1));
     let cols_f = f32::from(cols.max(1));
-    let usable_w = (available.x - 8.0).max(cols_f * 4.0);
-    let usable_h = (available.y - 8.0).max(rows_f * 8.0);
+    let pad = CANVAS_PADDING_PX * 2.0;
+    let usable_w = (available.x - pad).max(cols_f * 4.0);
+    let usable_h = (available.y - pad).max(rows_f * 8.0);
 
     let ref_font = FontId::new(100.0, FontFamily::Monospace);
     let ref_w = ui.fonts_mut(|f| f.glyph_width(&ref_font, 'M'));
@@ -236,9 +241,10 @@ pub fn render_terminal_canvas_with_id(
 
     let rows = screen.rows().max(1);
     let cols = screen.cols().max(1);
+    let pad = CANVAS_PADDING_PX * 2.0;
     let desired_size = Vec2::new(
-        cell_width * f32::from(cols) + 8.0,
-        cell_height * f32::from(rows) + 8.0,
+        cell_width * f32::from(cols) + pad,
+        cell_height * f32::from(rows) + pad,
     );
 
     let (_, rect) = ui.allocate_space(desired_size);
@@ -251,24 +257,16 @@ pub fn render_terminal_canvas_with_id(
         ui.ctx().memory_mut(|m| m.request_focus(canvas_id));
     }
     let screen_bg = theme.screen_bg();
-    painter.rect_filled(rect, 2.0, screen_bg);
+    painter.rect_filled(rect, 0.0, screen_bg);
 
-    // Center the terminal grid inside the allocated canvas rect
+    // Center the terminal grid inside the allocated canvas rect with 2 px minimum margin
     let grid_w = cell_width * f32::from(cols);
     let grid_h = cell_height * f32::from(rows);
-    let origin_x = (rect.min.x + ((rect.width() - grid_w) * 0.5).max(4.0)).floor();
-    let origin_y = (rect.min.y + ((rect.height() - grid_h) * 0.5).max(4.0)).floor();
+    let origin_x = (rect.min.x + ((rect.width() - grid_w) * 0.5).max(CANVAS_PADDING_PX)).floor();
+    let origin_y = (rect.min.y + ((rect.height() - grid_h) * 0.5).max(CANVAS_PADDING_PX)).floor();
 
     let metrics = GridMetrics::new(origin_x, origin_y, cell_width, cell_height, rows, cols);
     let grid_rect = metrics.grid_rect();
-
-    // Subtle bezel border around the active 3270 display area
-    painter.rect_stroke(
-        grid_rect.expand(2.0),
-        2.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(0x28, 0x34, 0x44)),
-        StrokeKind::Outside,
-    );
 
     // 1. Render cells (background fill, character glyph, and underline)
     let is_formatted = screen.is_formatted();
