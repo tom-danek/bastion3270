@@ -12,7 +12,7 @@ use bastion3270_net::transport::{CertificateRejection, PeerCertificate};
 
 use crate::bridge::GuiSessionBridge;
 use crate::canvas::{
-    desired_canvas_size, font_size_for_resize, render_terminal_canvas, TERMINAL_CANVAS_ID,
+    desired_canvas_size, font_size_for_resize, render_terminal_canvas_with_id, TERMINAL_CANVAS_ID,
 };
 use crate::keymap::{translate_key_event, translate_text_input, GuiKeyAction, KeyboardPreset};
 use crate::message::{MessageLevel, StatusMessage};
@@ -29,6 +29,57 @@ const BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 /// Quiet time after the last change of the catalog before it is written (a burst of View menu
 /// changes is one write).
 const PROFILE_AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
+/// Maximum number of concurrent session tabs in one desktop window.
+pub const MAX_TABS: usize = 16;
+/// Maximum number of native OS windows open inside one `bastion3270-gui` process.
+pub const MAX_WINDOWS: usize = 8;
+
+/// App-level actions requested from inside a secondary OS window during its frame.
+#[derive(Debug, Default)]
+struct WindowRequests {
+    open_new_window: bool,
+    open_profile_manager: bool,
+    quit_app: bool,
+    updated_profile: Option<(String, SavedProfile)>,
+}
+
+/// An additional native OS window hosted inside the same process (`egui` immediate viewport),
+/// so macOS / Windows / Linux group all `bastion3270` windows under one application instance.
+#[derive(Debug)]
+struct SecondaryWindow {
+    id: u64,
+    app: Bastion3270GuiApp,
+    catalog_generation: u64,
+    last_outer_rect: Option<egui::Rect>,
+    focus_requested: bool,
+}
+
+impl SecondaryWindow {
+    fn viewport_id(&self) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(("bastion3270_window", self.id))
+    }
+}
+
+/// State of a background (non-active) session tab.
+///
+/// The active tab's fields live directly on [`Bastion3270GuiApp`] and are swapped with an
+/// [`InactiveTab`] when switching tabs.
+#[derive(Debug)]
+struct InactiveTab {
+    profile_name: String,
+    profile_index: usize,
+    theme: TerminalTheme,
+    keyboard: KeyboardPreset,
+    screen: SafeScreenView,
+    oia: OiaStatusModel,
+    bridge: GuiSessionBridge,
+    status_message: Option<StatusMessage>,
+    selection: Option<Selection>,
+    drag_anchor: Option<(u16, u16)>,
+    untrusted_certificate: Option<UntrustedCertificate>,
+    alarm_until: Option<Instant>,
+    has_unread: bool,
+}
 
 /// Complete desktop application state for `bastion3270-gui`.
 #[derive(Debug)]
@@ -68,6 +119,20 @@ pub struct Bastion3270GuiApp {
     profile_save_error: Option<String>,
     /// Diagnostics log of this run, shown in Help, About.
     log_path: Option<PathBuf>,
+    /// Numeric window identity (`0` for the root OS window, `>= 1` for secondary viewports).
+    window_id: u64,
+    /// Additional native OS windows hosted in this process (populated only on the root window).
+    secondary_windows: Vec<SecondaryWindow>,
+    /// Next unique id for [`Self::secondary_windows`].
+    next_window_id: u64,
+    /// Monotonic counter bumped whenever the shared [`Self::catalog`] changes, so secondary
+    /// windows stay in sync with Profile Manager and View-menu edits.
+    catalog_generation: u64,
+    /// Pending app-level requests produced while rendering a secondary window.
+    window_requests: WindowRequests,
+    /// Set when the user explicitly chose **Session → Quit** so closing the root viewport exits
+    /// the whole application even when secondary windows are open.
+    quitting: bool,
     /// Timestamp when the last audible/visual alarm (`WCC sound_alarm`) was triggered.
     alarm_until: Option<Instant>,
     /// Start instant used to compute the 500ms blink phase.
@@ -91,6 +156,11 @@ pub struct Bastion3270GuiApp {
     /// Timestamp of the last user-initiated window resize, used to snap the window snugly to the
     /// terminal grid once resizing settles.
     user_resized_at: Option<Instant>,
+    /// Open session tabs in this window. `tabs.get(active_tab)` is `None` because the active
+    /// tab's state lives in the fields of `self`; every other slot holds `Some(InactiveTab)`.
+    tabs: Vec<Option<InactiveTab>>,
+    /// Zero-based index of the currently visible tab in `tabs`.
+    active_tab: usize,
 }
 
 /// The trust dialog: which profile's connection refused which certificate.
@@ -129,6 +199,12 @@ impl Bastion3270GuiApp {
             profiles_changed_at: None,
             profile_save_error: None,
             log_path: None,
+            window_id: 0,
+            secondary_windows: Vec::new(),
+            next_window_id: 1,
+            catalog_generation: 0,
+            window_requests: WindowRequests::default(),
+            quitting: false,
             alarm_until: None,
             start_instant: Instant::now(),
             selection: None,
@@ -139,6 +215,8 @@ impl Bastion3270GuiApp {
             last_window_size: None,
             pending_programmatic_resize: None,
             user_resized_at: None,
+            tabs: vec![None],
+            active_tab: 0,
         };
         app.sync_preferences_from_selected_profile();
         Ok(app)
@@ -151,11 +229,255 @@ impl Bastion3270GuiApp {
     pub fn with_profiles(mut self, opened: OpenedProfiles, log_path: Option<PathBuf>) -> Self {
         self.saved_catalog = opened.catalog.clone();
         self.catalog = opened.catalog;
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
         self.profile_store = Some(opened.store);
         self.status_message = opened.notice.map(StatusMessage::warning);
         self.log_path = log_path;
         self.sync_preferences_from_selected_profile();
         self
+    }
+
+    /// Creates a secondary OS window hosted in the same process, sharing this window's Tokio
+    /// runtime and profile catalog.
+    fn new_secondary_window(&self, window_id: u64) -> Self {
+        let mut win = Self {
+            saved_catalog: self.catalog.clone(),
+            catalog: self.catalog.clone(),
+            theme: TerminalTheme {
+                font_size_pt: self.theme.font_size_pt,
+                ..TerminalTheme::default()
+            },
+            keyboard: KeyboardPreset::default(),
+            screen: SafeScreenView::empty(24, 80),
+            oia: OiaStatusModel::default(),
+            bridge: self.bridge.new_sibling(),
+            profile_manager: None,
+            show_keypad_bar: self.show_keypad_bar,
+            keypad_shift_pf13_24: false,
+            status_message: None,
+            show_about: false,
+            show_connection_info: false,
+            profile_store: None,
+            profiles_changed_at: None,
+            profile_save_error: None,
+            log_path: self.log_path.clone(),
+            window_id,
+            secondary_windows: Vec::new(),
+            next_window_id: 1,
+            catalog_generation: self.catalog_generation,
+            window_requests: WindowRequests::default(),
+            quitting: false,
+            alarm_until: None,
+            start_instant: Instant::now(),
+            selection: None,
+            drag_anchor: None,
+            untrusted_certificate: None,
+            resize_window_to_terminal: true,
+            last_grid_dims: (24, 80),
+            last_window_size: None,
+            pending_programmatic_resize: None,
+            user_resized_at: None,
+            tabs: vec![None],
+            active_tab: 0,
+        };
+        win.sync_preferences_from_selected_profile();
+        win
+    }
+
+    /// Total number of open native OS windows in this application instance (always at least `1`).
+    #[must_use]
+    pub const fn window_count(&self) -> usize {
+        1 + self.secondary_windows.len()
+    }
+
+    /// Opens a new native `bastion3270` OS window inside the same application process, so the OS
+    /// groups all windows together (one Dock icon and native window switching on macOS) while
+    /// sharing one Tokio runtime and one profile catalog.
+    ///
+    /// Returns `false` if [`MAX_WINDOWS`] has already been reached.
+    pub fn open_new_window(&mut self) -> bool {
+        if self.window_id != 0 {
+            self.window_requests.open_new_window = true;
+            return true;
+        }
+        if self.window_count() >= MAX_WINDOWS {
+            self.status_message = Some(StatusMessage::warning(format!(
+                "Maximum of {MAX_WINDOWS} windows reached."
+            )));
+            return false;
+        }
+        let id = self.next_window_id;
+        self.next_window_id = self.next_window_id.wrapping_add(1);
+        let app = self.new_secondary_window(id);
+        self.secondary_windows.push(SecondaryWindow {
+            id,
+            app,
+            catalog_generation: self.catalog_generation,
+            last_outer_rect: None,
+            focus_requested: true,
+        });
+        true
+    }
+
+    /// Number of open session tabs in this window (always at least `1`).
+    #[must_use]
+    pub const fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Zero-based index of the currently active session tab.
+    #[must_use]
+    pub const fn active_tab_index(&self) -> usize {
+        self.active_tab
+    }
+
+    /// Opens a new disconnected session tab initialized from the currently selected profile
+    /// (sharing this window's Tokio runtime) and switches to it.
+    ///
+    /// Returns `false` if [`MAX_TABS`] has already been reached.
+    pub fn new_tab(&mut self) -> bool {
+        if self.tabs.len() >= MAX_TABS {
+            self.status_message = Some(StatusMessage::warning(format!(
+                "Maximum of {MAX_TABS} tabs reached."
+            )));
+            return false;
+        }
+        let profile_index = self.catalog.selected_index();
+        let selected = self.catalog.selected();
+        let profile_name = selected.map_or_else(String::new, |p| p.name.clone());
+        let mut theme = TerminalTheme {
+            font_size_pt: self.theme.font_size_pt,
+            ..TerminalTheme::default()
+        };
+        let mut keyboard = KeyboardPreset::default();
+        let mut oia = OiaStatusModel::default();
+        let mut rows = 24u16;
+        let mut cols = 80u16;
+        if let Some(p) = selected {
+            theme.color_scheme = p.color_scheme;
+            theme.cursor_style = p.cursor_style;
+            theme.crosshair_enabled = p.crosshair_enabled;
+            theme.highlight_input_fields = p.highlight_input_fields;
+            keyboard = p.keyboard;
+            oia.terminal_model = p.connection.terminal_model;
+            oia.codepage.clone_from(&p.connection.codepage);
+            oia.is_tls = matches!(p.connection.tls_mode, TlsMode::Enabled);
+            (rows, cols) = Self::dimensions_for_model(p.connection.terminal_model);
+            oia.rows = rows;
+            oia.cols = cols;
+        }
+        let tab = InactiveTab {
+            profile_name,
+            profile_index,
+            theme,
+            keyboard,
+            screen: SafeScreenView::empty(rows, cols),
+            oia,
+            bridge: self.bridge.new_sibling(),
+            status_message: None,
+            selection: None,
+            drag_anchor: None,
+            untrusted_certificate: None,
+            alarm_until: None,
+            has_unread: false,
+        };
+        let new_idx = self.tabs.len();
+        self.tabs.push(Some(tab));
+        self.switch_tab(new_idx)
+    }
+
+    /// Switches the active view to tab `target`, preserving the previous tab's live session in
+    /// the background.
+    pub fn switch_tab(&mut self, target: usize) -> bool {
+        if target == self.active_tab || target >= self.tabs.len() {
+            return false;
+        }
+        let Some(next) = self.tabs.get_mut(target).and_then(Option::take) else {
+            return false;
+        };
+
+        let current_profile_index = self.catalog.selected_index();
+        let current_profile_name = self
+            .catalog
+            .selected()
+            .map_or_else(String::new, |p| p.name.clone());
+
+        let parked = InactiveTab {
+            profile_name: current_profile_name,
+            profile_index: current_profile_index,
+            theme: std::mem::replace(&mut self.theme, next.theme),
+            keyboard: std::mem::replace(&mut self.keyboard, next.keyboard),
+            screen: std::mem::replace(&mut self.screen, next.screen),
+            oia: std::mem::replace(&mut self.oia, next.oia),
+            bridge: std::mem::replace(&mut self.bridge, next.bridge),
+            status_message: std::mem::replace(&mut self.status_message, next.status_message),
+            selection: std::mem::replace(&mut self.selection, next.selection),
+            drag_anchor: std::mem::replace(&mut self.drag_anchor, next.drag_anchor),
+            untrusted_certificate: std::mem::replace(
+                &mut self.untrusted_certificate,
+                next.untrusted_certificate,
+            ),
+            alarm_until: std::mem::replace(&mut self.alarm_until, next.alarm_until),
+            has_unread: false,
+        };
+
+        let previous = self.active_tab;
+        if let Some(slot) = self.tabs.get_mut(previous) {
+            *slot = Some(parked);
+        }
+        self.active_tab = target;
+        self.select_profile_for_tab(&next.profile_name, next.profile_index);
+        true
+    }
+
+    /// Closes tab `index` and disconnects its session. The last remaining tab cannot be closed
+    /// (returns `false`).
+    pub fn close_tab(&mut self, index: usize) -> bool {
+        if self.tabs.len() <= 1 || index >= self.tabs.len() {
+            return false;
+        }
+        if index == self.active_tab {
+            let neighbor = if index + 1 < self.tabs.len() {
+                index + 1
+            } else {
+                index.saturating_sub(1)
+            };
+            self.switch_tab(neighbor);
+        }
+        let _removed = self.tabs.remove(index);
+        if index < self.active_tab {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        }
+        true
+    }
+
+    /// Switches to the next tab (wrapping around).
+    pub fn select_next_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            let next = (self.active_tab + 1) % self.tabs.len();
+            self.switch_tab(next);
+        }
+    }
+
+    /// Switches to the previous tab (wrapping around).
+    pub fn select_prev_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            let prev = if self.active_tab == 0 {
+                self.tabs.len().saturating_sub(1)
+            } else {
+                self.active_tab.saturating_sub(1)
+            };
+            self.switch_tab(prev);
+        }
+    }
+
+    fn select_profile_for_tab(&mut self, name: &str, fallback_index: usize) {
+        if let Some(idx) = self.catalog.profiles().iter().position(|p| p.name == name) {
+            self.catalog.select(idx);
+        } else if !self.catalog.is_empty() {
+            let clamped = fallback_index.min(self.catalog.len().saturating_sub(1));
+            self.catalog.select(clamped);
+        }
     }
 
     /// Removes an informational message (e.g. "Connecting…") once it no longer applies;
@@ -175,8 +497,17 @@ impl Bastion3270GuiApp {
     /// does not undo it.
     fn update_selected_profile(&mut self, change: impl Fn(&mut SavedProfile)) {
         let index = self.catalog.selected_index();
+        let original_name = self.catalog.selected().map(|p| p.name.clone());
         if let Some(profile) = self.catalog.selected_mut() {
             change(profile);
+            if self.window_id != 0 {
+                if let Some(name) = original_name {
+                    self.window_requests.updated_profile = Some((name, profile.clone()));
+                }
+            }
+        }
+        if self.window_id == 0 {
+            self.catalog_generation = self.catalog_generation.wrapping_add(1);
         }
         if let Some(manager) = &mut self.profile_manager {
             manager.mirror(index, change);
@@ -220,6 +551,7 @@ impl Bastion3270GuiApp {
             return false;
         };
         self.catalog = catalog;
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
         self.profile_manager = None;
         self.sync_preferences_from_selected_profile();
         self.autosave_profiles(true);
@@ -369,96 +701,50 @@ impl Bastion3270GuiApp {
         self.clear_info_message();
     }
 
-    /// Drains all pending [`SessionEvent`]s from the background bridge and updates
-    /// [`Self::screen`] and [`Self::oia`].
+    /// Drains all pending [`SessionEvent`]s from the active tab and every background tab,
+    /// updating screen buffers, OIA states, and unread indicators so no bounded channel stalls.
     ///
-    /// Returns the number of events processed.
+    /// Returns the total number of events processed across all tabs.
     pub fn process_session_events(&mut self) -> usize {
-        let events = self.bridge.poll_events();
-        let count = events.len();
-        for event in events {
-            match event {
-                SessionEvent::StateChanged(state) => {
-                    self.oia.session_state = state;
-                }
-                SessionEvent::NegotiationComplete {
-                    is_tn3270e,
-                    assigned_lu,
-                } => {
-                    self.oia.is_tn3270e = is_tn3270e;
-                    self.oia.assigned_lu = assigned_lu;
-                    self.oia.session_state = SessionState::Connected3270;
-                    self.clear_info_message();
-                }
-                SessionEvent::ScreenUpdated(view) => {
-                    // A new screen invalidates the selection (it may no longer match).
-                    if self.drag_anchor.is_none() {
-                        self.selection = None;
-                    }
-                    self.oia.rows = view.rows();
-                    self.oia.cols = view.cols();
-                    self.oia.cursor_row = view.cursor_row();
-                    self.oia.cursor_col = view.cursor_col();
-                    self.oia.is_formatted = view.is_formatted();
-                    self.screen = view;
-                }
-                SessionEvent::KeyboardStateChanged(kb_state) => {
-                    self.oia.keyboard_state = kb_state;
-                }
-                SessionEvent::Alarm => {
-                    self.alarm_until = Some(Instant::now() + ALARM_FLASH_DURATION);
-                    self.oia.alarm_active = true;
-                }
-                SessionEvent::NvtData(bytes) => {
-                    let banner = String::from_utf8_lossy(&bytes).trim().to_string();
-                    if !banner.is_empty() {
-                        self.status_message = Some(StatusMessage::info(format!("NVT: {banner}")));
-                    }
-                }
-                SessionEvent::InsertModeChanged(on) => {
-                    self.oia.insert_mode = on;
-                }
-                // The keyboard indicator already shows what the mode allows (`X -f` in NVT).
-                SessionEvent::HostModeChanged(_) => {}
-                SessionEvent::Warning(msg) => {
-                    self.status_message = Some(StatusMessage::warning(msg));
-                }
-                // Shown by the OIA bar (`ERR: …`); a "Connecting…" note is out of date.
-                SessionEvent::Error(err) => {
-                    self.oia.session_state = SessionState::Error(err);
-                    self.oia.connection_info = None;
-                    self.clear_info_message();
-                }
-                SessionEvent::Disconnected => {
-                    self.oia.session_state = SessionState::Disconnected;
-                    self.oia.connection_info = None;
-                    self.clear_info_message();
-                }
-            }
+        let now = Instant::now();
+        let active_profile_name = self.catalog.selected().map(|p| p.name.clone());
+        let mut total = apply_bridge_events(
+            &mut self.bridge,
+            &mut self.oia,
+            &mut self.screen,
+            &mut self.status_message,
+            &mut self.selection,
+            self.drag_anchor.is_some(),
+            &mut self.alarm_until,
+            &mut self.untrusted_certificate,
+            active_profile_name.as_deref(),
+            None,
+            now,
+        );
+
+        for tab in self.tabs.iter_mut().flatten() {
+            let mut unread = tab.has_unread;
+            total += apply_bridge_events(
+                &mut tab.bridge,
+                &mut tab.oia,
+                &mut tab.screen,
+                &mut tab.status_message,
+                &mut tab.selection,
+                tab.drag_anchor.is_some(),
+                &mut tab.alarm_until,
+                &mut tab.untrusted_certificate,
+                Some(tab.profile_name.as_str()),
+                Some(&mut unread),
+                now,
+            );
+            tab.has_unread = unread;
         }
 
-        if self.oia.session_state.is_active() {
-            self.oia.connection_info = self.bridge.connection_info();
+        for win in &mut self.secondary_windows {
+            total += win.app.process_session_events();
         }
 
-        if let Some(rejection) = self.bridge.take_refused_certificate() {
-            if let Some(profile) = self.catalog.selected() {
-                self.untrusted_certificate = Some(UntrustedCertificate {
-                    profile_name: profile.name.clone(),
-                    rejection,
-                });
-            }
-        }
-
-        // Expire visual alarm indicator after ALARM_FLASH_DURATION
-        if let Some(deadline) = self.alarm_until {
-            if Instant::now() >= deadline {
-                self.alarm_until = None;
-                self.oia.alarm_active = false;
-            }
-        }
-
-        count
+        total
     }
 
     /// Executes a [`GuiKeyAction`] (from hardware keyboard or on-screen 3270 keypad).
@@ -488,51 +774,94 @@ impl Bastion3270GuiApp {
                 self.theme.reset_zoom();
                 self.resize_window_to_terminal = true;
             }
+            GuiKeyAction::NewWindow => {
+                self.open_new_window();
+            }
+            GuiKeyAction::NewTab => {
+                self.new_tab();
+            }
+            GuiKeyAction::CloseTab => {
+                self.close_tab(self.active_tab);
+            }
+            GuiKeyAction::SelectTab(idx) => {
+                self.switch_tab(idx);
+            }
+            GuiKeyAction::NextTab => {
+                self.select_next_tab();
+            }
+            GuiKeyAction::PrevTab => {
+                self.select_prev_tab();
+            }
         }
     }
 
-    /// Renders the complete GUI into the root `egui::Ui` of one frame.
+    /// Renders the complete GUI for the root window, the Profile Manager viewport, and all
+    /// secondary OS windows hosted inside this process.
     ///
-    /// Pending session events are drained first, so the frame always shows the latest screen.
-    /// (`eframe` also drains them in `App::logic`, which keeps running while the window is
-    /// hidden; draining an empty queue here is a no-op.)
+    /// Pending session events are drained first, so every window shows the latest screen.
     pub fn render_ui(&mut self, ui: &mut Ui) {
         self.process_session_events();
-        // `Context` is a cheap reference-counted handle. Cloning it releases the shared borrow
-        // of `ui`, which the panels below need mutably.
+        let ctx = ui.ctx().clone();
+
+        // If the user closes the root window while other windows are still open (not an explicit
+        // Quit), keep the application alive by promoting the first secondary window into the root
+        // viewport so only the closed window disappears.
+        if self.window_id == 0
+            && !self.quitting
+            && !self.secondary_windows.is_empty()
+            && ui.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.promote_first_secondary_window(&ctx);
+        }
+
+        self.render_window_contents(ui);
+
+        if self.window_id == 0 {
+            self.render_profile_manager(&ctx);
+            self.render_secondary_windows(&ctx);
+        }
+    }
+
+    /// Renders one window's panels, dialogs, and terminal canvas into its own `egui::Ui`.
+    fn render_window_contents(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
 
         // Intercept hardware keyboard input (especially Tab / Shift+Tab, Enter, PF keys, and text)
         // BEFORE rendering any GUI buttons or panels so `egui`'s built-in widget focus navigation
         // does not steal `Tab` to cycle focus across toolbar/keypad buttons.
-        // The profile manager is a window of its own with its own keyboard input. Only where it
-        // is drawn inside this window (no second window possible) does a text field of it get
-        // the keys instead of the terminal.
-        let canvas_id = egui::Id::unique(TERMINAL_CANVAS_ID);
+        // Only the focused OS window processes keyboard input, so typing in one window never
+        // leaks into another.
+        let canvas_id = egui::Id::unique((TERMINAL_CANVAS_ID, self.window_id));
+        let window_focused = ui.input(|i| i.focused);
         let profile_text_input_focused =
             self.profile_manager.is_some() && ctx.egui_wants_keyboard_input();
-        if !profile_text_input_focused {
+        if window_focused && !profile_text_input_focused {
             self.capture_keyboard_events(ctx);
         }
 
-        // Menu bar, then the toolbar with the actions used all the time
-        Panel::top("bastion3270_menu_bar").show(ui, |ui| {
+        // Menu bar, toolbar, and session tab bar
+        let win_id = self.window_id;
+        Panel::top(egui::Id::unique(("bastion3270_menu_bar", win_id))).show(ui, |ui| {
             self.render_menu_bar(ui);
         });
-        Panel::top("bastion3270_top_toolbar").show(ui, |ui| {
+        Panel::top(egui::Id::unique(("bastion3270_top_toolbar", win_id))).show(ui, |ui| {
             self.render_top_toolbar(ui);
+        });
+        Panel::top(egui::Id::unique(("bastion3270_tab_bar", win_id))).show(ui, |ui| {
+            self.render_tab_bar(ui);
         });
 
         // Optional 3270 function keypad toolbar
         if self.show_keypad_bar {
-            Panel::top("bastion3270_keypad_bar").show(ui, |ui| {
+            Panel::top(egui::Id::unique(("bastion3270_keypad_bar", win_id))).show(ui, |ui| {
                 self.render_keypad_bar(ui);
             });
         }
 
         // Bottom Operator Information Area (OIA) status bar
-        Panel::bottom("bastion3270_oia_bar").show(ui, |ui| {
+        Panel::bottom(egui::Id::unique(("bastion3270_oia_bar", win_id))).show(ui, |ui| {
             if render_oia_bar(ui, &self.oia) {
                 self.show_connection_info = true;
             }
@@ -547,13 +876,12 @@ impl Bastion3270GuiApp {
             self.status_message = None;
         }
         if self.status_message.is_some() {
-            Panel::bottom("bastion3270_message_line").show(ui, |ui| {
+            Panel::bottom(egui::Id::unique(("bastion3270_message_line", win_id))).show(ui, |ui| {
                 self.render_message_line(ui);
             });
         }
 
         self.render_windows(ctx);
-        self.render_profile_manager(ctx);
 
         // Central Terminal Canvas
         egui::CentralPanel::default()
@@ -569,12 +897,13 @@ impl Bastion3270GuiApp {
                     (self.start_instant.elapsed().as_millis() / BLINK_HALF_PERIOD.as_millis()) % 2
                         == 1;
 
-                let interaction = render_terminal_canvas(
+                let interaction = render_terminal_canvas_with_id(
                     ui,
                     &self.screen,
                     &self.theme,
                     blink_off,
                     self.selection,
+                    canvas_id,
                 );
 
                 if let Some(move_act) = interaction.clicked_cursor_move {
@@ -595,14 +924,11 @@ impl Bastion3270GuiApp {
             });
 
         // Keep keyboard focus locked onto the 3270 terminal canvas (with `lock_focus = true` for
-        // `Tab` / `Shift+Tab`) whenever no text edit box in the Profile Manager holds focus.
-        // Because `egui` processes `Tab` focus movement inside `Context::begin_pass` before
-        // `render_ui` runs, locking `Tab` on `canvas_id` at the end of frame N guarantees that
-        // pressing `Tab` in frame N+1 never moves focus to the top toolbar ComboBox or buttons
-        // (zero visual flicker!).
+        // `Tab` / `Shift+Tab`) whenever this window is focused and no Profile Manager text field
+        // holds focus.
         let profile_text_input_focused_after =
             self.profile_manager.is_some() && ctx.egui_wants_keyboard_input();
-        if !profile_text_input_focused_after {
+        if window_focused && !profile_text_input_focused_after {
             let tab_filter = egui::EventFilter {
                 tab: true,
                 horizontal_arrows: true,
@@ -613,6 +939,140 @@ impl Bastion3270GuiApp {
                 m.request_focus(canvas_id);
                 m.set_focus_lock_filter(canvas_id, tab_filter);
             });
+        }
+    }
+
+    /// Promotes the first secondary window into the root viewport when the user closes the root
+    /// window while other windows are still open.
+    fn promote_first_secondary_window(&mut self, ctx: &Context) {
+        if self.secondary_windows.is_empty() {
+            return;
+        }
+        let promoted = self.secondary_windows.remove(0);
+        let target_profile_name = promoted
+            .app
+            .catalog
+            .selected()
+            .map_or_else(String::new, |p| p.name.clone());
+        let target_profile_index = promoted.app.catalog.selected_index();
+
+        self.theme = promoted.app.theme;
+        self.keyboard = promoted.app.keyboard;
+        self.screen = promoted.app.screen;
+        self.oia = promoted.app.oia;
+        self.bridge = promoted.app.bridge;
+        self.show_keypad_bar = promoted.app.show_keypad_bar;
+        self.keypad_shift_pf13_24 = promoted.app.keypad_shift_pf13_24;
+        self.status_message = promoted.app.status_message;
+        self.show_about = promoted.app.show_about;
+        self.show_connection_info = promoted.app.show_connection_info;
+        self.alarm_until = promoted.app.alarm_until;
+        self.selection = promoted.app.selection;
+        self.drag_anchor = promoted.app.drag_anchor;
+        self.untrusted_certificate = promoted.app.untrusted_certificate;
+        self.tabs = promoted.app.tabs;
+        self.active_tab = promoted.app.active_tab;
+        self.last_grid_dims = promoted.app.last_grid_dims;
+        self.last_window_size = promoted.app.last_window_size;
+        self.resize_window_to_terminal = false;
+        self.pending_programmatic_resize = None;
+        self.user_resized_at = None;
+        self.select_profile_for_tab(&target_profile_name, target_profile_index);
+
+        if let Some(rect) = promoted.last_outer_rect {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(rect.min));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(rect.size()));
+        }
+    }
+
+    /// Renders every secondary OS window as an `egui` immediate viewport inside this process and
+    /// applies any app-level actions (New Window, Profiles, Quit, profile edits) they requested.
+    fn render_secondary_windows(&mut self, ctx: &Context) {
+        let mut windows = std::mem::take(&mut self.secondary_windows);
+        let mut open_new_count = 0usize;
+        let mut open_profile_manager = false;
+        let mut quit_app = false;
+        let mut profile_updates: Vec<(String, SavedProfile)> = Vec::new();
+        let mut surviving = Vec::with_capacity(windows.len());
+
+        for mut win in windows.drain(..) {
+            if win.catalog_generation != self.catalog_generation {
+                let selected_name = win
+                    .app
+                    .catalog
+                    .selected()
+                    .map_or_else(String::new, |p| p.name.clone());
+                let selected_idx = win.app.catalog.selected_index();
+                win.app.catalog = self.catalog.clone();
+                win.app.select_profile_for_tab(&selected_name, selected_idx);
+                win.catalog_generation = self.catalog_generation;
+            }
+
+            let vp_id = win.viewport_id();
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title("bastion3270 — TN3270/TN3270E Client")
+                .with_app_id(crate::icon::APP_ID)
+                .with_inner_size([1024.0, 680.0])
+                .with_min_inner_size([400.0, 280.0]);
+            if let Some(icon) = crate::icon::app_icon() {
+                builder = builder.with_icon(icon);
+            }
+
+            let (closed, outer_rect) = ctx.show_viewport_immediate(vp_id, builder, |ui, class| {
+                let closed = class != egui::ViewportClass::EmbeddedWindow
+                    && ui.input(|i| i.viewport().close_requested());
+                let outer_rect = ui.input(|i| i.viewport().outer_rect);
+                win.app.render_window_contents(ui);
+                (closed, outer_rect)
+            });
+
+            win.last_outer_rect = outer_rect;
+            if win.focus_requested {
+                ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Focus);
+                win.focus_requested = false;
+            }
+
+            let req = std::mem::take(&mut win.app.window_requests);
+            if req.open_new_window {
+                open_new_count += 1;
+            }
+            if req.open_profile_manager {
+                open_profile_manager = true;
+            }
+            if req.quit_app {
+                quit_app = true;
+            }
+            if let Some(update) = req.updated_profile {
+                profile_updates.push(update);
+            }
+
+            if !closed {
+                surviving.push(win);
+            }
+        }
+
+        self.secondary_windows = surviving;
+
+        for (name, updated) in profile_updates {
+            if let Some(idx) = self.catalog.profiles().iter().position(|p| p.name == name) {
+                if let Some(slot) = self.catalog.get_mut(idx) {
+                    *slot = updated.clone();
+                    self.catalog_generation = self.catalog_generation.wrapping_add(1);
+                }
+                if let Some(manager) = &mut self.profile_manager {
+                    manager.mirror(idx, |p| *p = updated.clone());
+                }
+            }
+        }
+        for _ in 0..open_new_count {
+            self.open_new_window();
+        }
+        if open_profile_manager {
+            self.show_profile_manager(ctx);
+        }
+        if quit_app {
+            self.quitting = true;
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         }
     }
 
@@ -695,7 +1155,20 @@ impl Bastion3270GuiApp {
         // Explicitly consume Tab and Shift+Tab from egui::InputState so egui's internal
         // focus navigation does not cycle focus across toolbar/keypad buttons.
         ctx.input_mut(|input| {
-            if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
+            let ctrl_shift = Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::NONE
+            };
+            let ctrl_only = Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            };
+            if input.consume_key(ctrl_shift, egui::Key::Tab) {
+                actions.push(GuiKeyAction::PrevTab);
+            } else if input.consume_key(ctrl_only, egui::Key::Tab) {
+                actions.push(GuiKeyAction::NextTab);
+            } else if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
                 actions.push(GuiKeyAction::Action(ActionKey::BackTab));
             } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
                 actions.push(GuiKeyAction::Action(ActionKey::Tab));
@@ -706,12 +1179,22 @@ impl Bastion3270GuiApp {
                     Event::Key {
                         key,
                         pressed: true,
+                        repeat,
                         modifiers,
                         ..
                     } => {
                         if *key != egui::Key::Tab {
                             if let Some(act) = translate_key_event(*key, *modifiers, keyboard) {
-                                actions.push(act);
+                                // Never spawn or close multiple tabs/windows on key repeat.
+                                let suppress_repeat = matches!(
+                                    act,
+                                    GuiKeyAction::NewWindow
+                                        | GuiKeyAction::NewTab
+                                        | GuiKeyAction::CloseTab
+                                );
+                                if !*repeat || !suppress_repeat {
+                                    actions.push(act);
+                                }
                             }
                         }
                     }
@@ -760,7 +1243,7 @@ impl Bastion3270GuiApp {
 
             let mut selected_idx = self.catalog.selected_index();
             let mut changed = false;
-            egui::ComboBox::from_id_salt("profile_selector_combo")
+            egui::ComboBox::from_id_salt(("profile_selector_combo", self.window_id))
                 .selected_text(current_name)
                 .width(210.0)
                 .show_ui(ui, |ui| {
@@ -809,7 +1292,150 @@ impl Bastion3270GuiApp {
             {
                 self.connect_selected_profile();
             }
+
+            ui.separator();
+            let new_win_shortcut = ui
+                .ctx()
+                .format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N));
+            if ui
+                .button("+ New Window")
+                .on_hover_text(format!(
+                    "Open a new window for another session ({new_win_shortcut})"
+                ))
+                .clicked()
+            {
+                self.open_new_window();
+            }
         });
+    }
+
+    /// Builds the display metadata for every open tab so `render_tab_bar` can draw them without
+    /// borrowing `self` mutably while iterating.
+    fn collect_tab_summaries(&self) -> Vec<TabSummary> {
+        let active_name = self
+            .catalog
+            .selected()
+            .map_or_else(|| "Session".to_owned(), |p| p.name.clone());
+
+        (0..self.tabs.len())
+            .map(|idx| {
+                if idx == self.active_tab {
+                    TabSummary {
+                        index: idx,
+                        title: format_tab_title(idx, &active_name, self.oia.assigned_lu.as_deref()),
+                        dot_color: tab_status_color(&self.oia.session_state, false),
+                        has_unread: false,
+                        is_active: true,
+                    }
+                } else if let Some(Some(tab)) = self.tabs.get(idx) {
+                    TabSummary {
+                        index: idx,
+                        title: format_tab_title(
+                            idx,
+                            &tab.profile_name,
+                            tab.oia.assigned_lu.as_deref(),
+                        ),
+                        dot_color: tab_status_color(&tab.oia.session_state, tab.has_unread),
+                        has_unread: tab.has_unread,
+                        is_active: false,
+                    }
+                } else {
+                    TabSummary {
+                        index: idx,
+                        title: format!("{}: Session", idx + 1),
+                        dot_color: Color32::from_rgb(0x7F, 0x8C, 0x8D),
+                        has_unread: false,
+                        is_active: false,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Tab bar showing every open session tab with connection status, optional LU name,
+    /// background activity indicator, close button, and a `+` button to add a new tab.
+    fn render_tab_bar(&mut self, ui: &mut Ui) {
+        let can_close = self.tabs.len() > 1;
+        let can_add = self.tabs.len() < MAX_TABS;
+        let summaries = self.collect_tab_summaries();
+
+        let mut switch_to: Option<usize> = None;
+        let mut close_idx: Option<usize> = None;
+        let mut open_new = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for tab in summaries {
+                let fill = if tab.is_active {
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                } else {
+                    ui.visuals().faint_bg_color
+                };
+                let stroke = if tab.is_active {
+                    ui.visuals().selection.stroke
+                } else {
+                    ui.visuals().widgets.noninteractive.bg_stroke
+                };
+                egui::Frame::NONE
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.5, tab.dot_color);
+
+                            let mut text = RichText::new(&tab.title);
+                            if tab.is_active || tab.has_unread {
+                                text = text.strong();
+                            }
+                            let label_resp = ui.add(
+                                egui::Button::new(text)
+                                    .frame(false)
+                                    .sense(egui::Sense::click()),
+                            );
+                            if label_resp.clicked() && !tab.is_active {
+                                switch_to = Some(tab.index);
+                            }
+                            if can_close && label_resp.middle_clicked() {
+                                close_idx = Some(tab.index);
+                            }
+
+                            if can_close
+                                && ui
+                                    .add(egui::Button::new("×").frame(false).small())
+                                    .on_hover_text("Close tab")
+                                    .clicked()
+                            {
+                                close_idx = Some(tab.index);
+                            }
+                        });
+                    });
+            }
+
+            let new_tab_shortcut = ui
+                .ctx()
+                .format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::T));
+            if ui
+                .add_enabled(can_add, egui::Button::new("+").small())
+                .on_hover_text(format!("New session tab ({new_tab_shortcut})"))
+                .clicked()
+            {
+                open_new = true;
+            }
+        });
+
+        if let Some(idx) = close_idx {
+            self.close_tab(idx);
+        } else if let Some(idx) = switch_to {
+            self.switch_tab(idx);
+        } else if open_new {
+            self.new_tab();
+        }
     }
 
     /// Menu bar: everything that is not needed all the time.
@@ -829,8 +1455,40 @@ impl Bastion3270GuiApp {
         });
     }
 
-    /// Session menu: connect, choose the profile (only while disconnected), quit.
+    /// Session menu: tabs, new window, connect, choose the profile (only while disconnected), quit.
     fn render_session_menu(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let shortcut = |modifiers, key| ctx.format_shortcut(&KeyboardShortcut::new(modifiers, key));
+        if ui
+            .add_enabled(
+                self.tabs.len() < MAX_TABS,
+                egui::Button::new("New Tab").shortcut_text(shortcut(Modifiers::COMMAND, Key::T)),
+            )
+            .on_hover_text("Open another session tab in this window")
+            .clicked()
+        {
+            self.new_tab();
+        }
+        if ui
+            .add_enabled(
+                self.tabs.len() > 1,
+                egui::Button::new("Close Tab").shortcut_text(shortcut(Modifiers::COMMAND, Key::W)),
+            )
+            .on_hover_text("Disconnect and close the current session tab")
+            .clicked()
+        {
+            self.close_tab(self.active_tab);
+        }
+        if ui
+            .add(
+                egui::Button::new("New Window").shortcut_text(shortcut(Modifiers::COMMAND, Key::N)),
+            )
+            .on_hover_text("Open another bastion3270 window for a separate session")
+            .clicked()
+        {
+            self.open_new_window();
+        }
+        ui.separator();
         let is_active = self.oia.session_state.is_active() || self.bridge.is_connected();
         if ui
             .add_enabled(!is_active, egui::Button::new("Connect"))
@@ -865,8 +1523,16 @@ impl Bastion3270GuiApp {
             self.show_profile_manager(ui.ctx());
         }
         ui.separator();
-        if ui.button("Quit").clicked() {
+        if ui.button("Close Window").clicked() {
             ui.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ui.button("Quit").clicked() {
+            if self.window_id == 0 {
+                self.quitting = true;
+                ui.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.window_requests.quit_app = true;
+            }
         }
     }
 
@@ -978,6 +1644,10 @@ impl Bastion3270GuiApp {
 
     /// Opens the profile manager, or brings its window to the front if it is open.
     fn show_profile_manager(&mut self, ctx: &Context) {
+        if self.window_id != 0 {
+            self.window_requests.open_profile_manager = true;
+            return;
+        }
         if self.profile_manager.is_some() {
             ctx.send_viewport_cmd_to(ProfileManager::viewport_id(), egui::ViewportCommand::Focus);
         }
@@ -1311,8 +1981,11 @@ impl eframe::App for Bastion3270GuiApp {
         self.process_session_events();
         self.autosave_profiles(false);
         // Request continuous repaint at ~20Hz while connected or blinking so incoming mainframe
-        // screens and cursor blink update smoothly even without mouse movement.
+        // screens and cursor blink update smoothly across all open windows.
         ctx.request_repaint_after(Duration::from_millis(50));
+        for win in &self.secondary_windows {
+            ctx.request_repaint_after_for(Duration::from_millis(50), win.viewport_id());
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -1323,6 +1996,171 @@ impl eframe::App for Bastion3270GuiApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.autosave_profiles(true);
     }
+}
+
+/// Summary displayed for one tab in the tab bar.
+struct TabSummary {
+    index: usize,
+    title: String,
+    dot_color: Color32,
+    has_unread: bool,
+    is_active: bool,
+}
+
+fn format_tab_title(index: usize, profile_name: &str, assigned_lu: Option<&str>) -> String {
+    let base = if profile_name.is_empty() {
+        "Session"
+    } else {
+        profile_name
+    };
+    let mut title = match assigned_lu {
+        Some(lu) if !lu.is_empty() => format!("{}: {base} [{lu}]", index + 1),
+        _ => format!("{}: {base}", index + 1),
+    };
+    if title.chars().count() > 28 {
+        title = title.chars().take(25).collect::<String>();
+        title.push_str("...");
+    }
+    title
+}
+
+const fn tab_status_color(state: &SessionState, has_unread: bool) -> Color32 {
+    if has_unread {
+        return Color32::from_rgb(0xFF, 0x9E, 0x3B);
+    }
+    match state {
+        SessionState::Connected3270 => Color32::from_rgb(0x2E, 0xEB, 0x5A),
+        SessionState::Connecting | SessionState::Negotiating => Color32::from_rgb(0xFF, 0xEA, 0x55),
+        SessionState::Error(_) => Color32::from_rgb(0xFF, 0x6B, 0x6B),
+        SessionState::Disconnected => Color32::from_rgb(0x7F, 0x8C, 0x8D),
+    }
+}
+
+/// Drains pending events from one tab's [`GuiSessionBridge`] and updates its state.
+///
+/// When `unread` is `Some` (an inactive background tab), host screen updates, alarms, errors,
+/// and disconnects mark the tab as having unread activity.
+#[allow(clippy::too_many_arguments)]
+fn apply_bridge_events(
+    bridge: &mut GuiSessionBridge,
+    oia: &mut OiaStatusModel,
+    screen: &mut SafeScreenView,
+    status_message: &mut Option<StatusMessage>,
+    selection: &mut Option<Selection>,
+    is_dragging: bool,
+    alarm_until: &mut Option<Instant>,
+    untrusted_certificate: &mut Option<UntrustedCertificate>,
+    profile_name: Option<&str>,
+    mut unread: Option<&mut bool>,
+    now: Instant,
+) -> usize {
+    let clear_info = |msg: &mut Option<StatusMessage>| {
+        if msg
+            .as_ref()
+            .is_some_and(|m| m.level() == MessageLevel::Info)
+        {
+            *msg = None;
+        }
+    };
+
+    let events = bridge.poll_events();
+    let count = events.len();
+    for event in events {
+        match event {
+            SessionEvent::StateChanged(state) => {
+                oia.session_state = state;
+            }
+            SessionEvent::NegotiationComplete {
+                is_tn3270e,
+                assigned_lu,
+            } => {
+                oia.is_tn3270e = is_tn3270e;
+                oia.assigned_lu = assigned_lu;
+                oia.session_state = SessionState::Connected3270;
+                clear_info(status_message);
+            }
+            SessionEvent::ScreenUpdated(view) => {
+                if !is_dragging {
+                    *selection = None;
+                }
+                oia.rows = view.rows();
+                oia.cols = view.cols();
+                oia.cursor_row = view.cursor_row();
+                oia.cursor_col = view.cursor_col();
+                oia.is_formatted = view.is_formatted();
+                *screen = view;
+                if let Some(flag) = unread.as_deref_mut() {
+                    *flag = true;
+                }
+            }
+            SessionEvent::KeyboardStateChanged(kb_state) => {
+                oia.keyboard_state = kb_state;
+            }
+            SessionEvent::Alarm => {
+                *alarm_until = Some(now + ALARM_FLASH_DURATION);
+                oia.alarm_active = true;
+                if let Some(flag) = unread.as_deref_mut() {
+                    *flag = true;
+                }
+            }
+            SessionEvent::NvtData(bytes) => {
+                let banner = String::from_utf8_lossy(&bytes).trim().to_string();
+                if !banner.is_empty() {
+                    *status_message = Some(StatusMessage::info(format!("NVT: {banner}")));
+                }
+            }
+            SessionEvent::InsertModeChanged(on) => {
+                oia.insert_mode = on;
+            }
+            // The keyboard indicator already shows what the mode allows (`X -f` in NVT).
+            SessionEvent::HostModeChanged(_) => {}
+            SessionEvent::Warning(msg) => {
+                *status_message = Some(StatusMessage::warning(msg));
+            }
+            // Shown by the OIA bar (`ERR: …`); a "Connecting…" note is out of date.
+            SessionEvent::Error(err) => {
+                oia.session_state = SessionState::Error(err);
+                oia.connection_info = None;
+                clear_info(status_message);
+                if let Some(flag) = unread.as_deref_mut() {
+                    *flag = true;
+                }
+            }
+            SessionEvent::Disconnected => {
+                oia.session_state = SessionState::Disconnected;
+                oia.connection_info = None;
+                clear_info(status_message);
+                if let Some(flag) = unread.as_deref_mut() {
+                    *flag = true;
+                }
+            }
+        }
+    }
+
+    if oia.session_state.is_active() {
+        oia.connection_info = bridge.connection_info();
+    }
+
+    if let Some(rejection) = bridge.take_refused_certificate() {
+        if let Some(name) = profile_name {
+            *untrusted_certificate = Some(UntrustedCertificate {
+                profile_name: name.to_owned(),
+                rejection,
+            });
+            if let Some(flag) = unread {
+                *flag = true;
+            }
+        }
+    }
+
+    if let Some(deadline) = *alarm_until {
+        if now >= deadline {
+            *alarm_until = None;
+            oia.alarm_active = false;
+        }
+    }
+
+    count
 }
 
 /// Renders a two-column grid of [`PeerCertificate`] fields.
@@ -1362,4 +2200,107 @@ fn fingerprint_groups(hex: &str) -> String {
         .filter_map(|group| std::str::from_utf8(group).ok())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn secondary_windows_run_in_process_and_promote_on_root_close() {
+        let mut app = Bastion3270GuiApp::new().expect("gui app");
+        assert_eq!(app.window_count(), 1);
+
+        // Open a second native window inside the same process.
+        assert!(app.open_new_window());
+        assert_eq!(app.window_count(), 2);
+
+        // Customize window 2, then promote it as if the user closed window 1.
+        app.oia.assigned_lu = Some("LU_WIN1".to_owned());
+        app.secondary_windows
+            .first_mut()
+            .expect("window 2")
+            .app
+            .oia
+            .assigned_lu = Some("LU_WIN2".to_owned());
+        let ctx = egui::Context::default();
+        app.promote_first_secondary_window(&ctx);
+        assert_eq!(app.window_count(), 1);
+        assert_eq!(app.oia.assigned_lu.as_deref(), Some("LU_WIN2"));
+
+        // Opening up to MAX_WINDOWS succeeds, one more is refused cleanly.
+        while app.window_count() < MAX_WINDOWS {
+            assert!(app.open_new_window());
+        }
+        assert_eq!(app.window_count(), MAX_WINDOWS);
+        assert!(!app.open_new_window());
+        assert!(app.status_message.is_some());
+
+        // Headless render with multiple in-process windows succeeds cleanly.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn tabs_preserve_independent_state_and_enforce_bounds() {
+        let mut app = Bastion3270GuiApp::new().expect("gui app");
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab_index(), 0);
+        // Cannot close the last remaining tab.
+        assert!(!app.close_tab(0));
+
+        // Customize tab 0, open tab 1, verify tab 1 has independent state.
+        app.oia.assigned_lu = Some("LU_TAB0".to_owned());
+        app.theme.color_scheme = TerminalColorScheme::AmberPhosphor;
+        assert!(app.new_tab());
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.oia.assigned_lu, None);
+        app.oia.assigned_lu = Some("LU_TAB1".to_owned());
+        app.theme.color_scheme = TerminalColorScheme::GreenPhosphor3278;
+
+        // Switching back restores tab 0's exact state.
+        assert!(app.switch_tab(0));
+        assert_eq!(app.active_tab_index(), 0);
+        assert_eq!(app.oia.assigned_lu.as_deref(), Some("LU_TAB0"));
+        assert_eq!(app.theme.color_scheme, TerminalColorScheme::AmberPhosphor);
+
+        // Next / prev wrap around cleanly.
+        app.select_next_tab();
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.oia.assigned_lu.as_deref(), Some("LU_TAB1"));
+        app.select_next_tab();
+        assert_eq!(app.active_tab_index(), 0);
+        app.select_prev_tab();
+        assert_eq!(app.active_tab_index(), 1);
+
+        // Closing an inactive tab before the active tab shifts active_tab_index down cleanly.
+        assert!(app.close_tab(0));
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab_index(), 0);
+        assert_eq!(app.oia.assigned_lu.as_deref(), Some("LU_TAB1"));
+
+        // Opening another tab and closing the active tab switches to its neighbor cleanly.
+        assert!(app.new_tab());
+        assert_eq!(app.active_tab_index(), 1);
+        assert!(app.close_tab(1));
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab_index(), 0);
+        assert_eq!(app.oia.assigned_lu.as_deref(), Some("LU_TAB1"));
+
+        // Opening up to MAX_TABS succeeds, one more is refused cleanly.
+        while app.tab_count() < MAX_TABS {
+            assert!(app.new_tab());
+        }
+        assert_eq!(app.tab_count(), MAX_TABS);
+        assert!(!app.new_tab());
+        assert!(app.status_message.is_some());
+
+        // Headless render with multiple tabs succeeds cleanly.
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+    }
 }

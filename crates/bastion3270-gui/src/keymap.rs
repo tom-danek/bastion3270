@@ -59,6 +59,18 @@ pub enum GuiKeyAction {
     ZoomOut,
     /// Reset terminal font size to 100%.
     ZoomReset,
+    /// Open a new desktop client window for a separate session.
+    NewWindow,
+    /// Open a new session tab in the current window.
+    NewTab,
+    /// Close the active session tab (when more than one tab is open).
+    CloseTab,
+    /// Switch to the 0-based tab index (`0..=8` for `Cmd/Ctrl+1`..`9`).
+    SelectTab(usize),
+    /// Switch to the next session tab.
+    NextTab,
+    /// Switch to the previous session tab.
+    PrevTab,
 }
 
 /// Translates a pressed `egui::Key` + `egui::Modifiers` into an optional [`GuiKeyAction`]
@@ -66,7 +78,9 @@ pub enum GuiKeyAction {
 ///
 /// Besides the preset, the desktop client keeps its own shortcuts: Ctrl+R Reset, Ctrl+L Clear,
 /// Ctrl+E Erase EOF, Ctrl+U Erase Input, Alt+1 / Alt+2 / Alt+3 PA1 / PA2 / PA3, Alt+C Clear,
-/// Ctrl+Plus / Ctrl+Minus / Ctrl+0 zoom.
+/// Ctrl+Plus / Ctrl+Minus / Ctrl+0 zoom, Cmd/Ctrl+N New Window, Cmd/Ctrl+T New Tab,
+/// Cmd/Ctrl+W Close Tab, Cmd/Ctrl+1..9 select tab, and Ctrl+Tab / Ctrl+Shift+Tab (or
+/// Cmd+Shift+[ / Cmd+Shift+]) next/previous tab.
 #[must_use]
 pub fn translate_key_event(
     key: Key,
@@ -102,6 +116,19 @@ pub fn translate_key_event(
             Key::Plus | Key::Equals => Some(GuiKeyAction::ZoomIn),
             Key::Minus => Some(GuiKeyAction::ZoomOut),
             Key::Num0 => Some(GuiKeyAction::ZoomReset),
+            Key::N if modifiers.command && !shift => Some(GuiKeyAction::NewWindow),
+            Key::T if modifiers.command && !shift => Some(GuiKeyAction::NewTab),
+            Key::W if modifiers.command && !shift => Some(GuiKeyAction::CloseTab),
+            Key::OpenBracket if modifiers.command && shift => Some(GuiKeyAction::PrevTab),
+            Key::CloseBracket if modifiers.command && shift => Some(GuiKeyAction::NextTab),
+            Key::Tab if modifiers.ctrl => Some(if shift {
+                GuiKeyAction::PrevTab
+            } else {
+                GuiKeyAction::NextTab
+            }),
+            key if modifiers.command && !shift => {
+                tab_number_index(key).map(GuiKeyAction::SelectTab)
+            }
             _ => None,
         };
     }
@@ -200,6 +227,21 @@ pub fn translate_text_input(text: &str) -> Vec<GuiKeyAction> {
         }
     }
     actions
+}
+
+const fn tab_number_index(key: Key) -> Option<usize> {
+    match key {
+        Key::Num1 => Some(0),
+        Key::Num2 => Some(1),
+        Key::Num3 => Some(2),
+        Key::Num4 => Some(3),
+        Key::Num5 => Some(4),
+        Key::Num6 => Some(5),
+        Key::Num7 => Some(6),
+        Key::Num8 => Some(7),
+        Key::Num9 => Some(8),
+        _ => None,
+    }
 }
 
 const fn function_key_number(key: Key) -> Option<u8> {
@@ -426,5 +468,97 @@ mod tests {
             t(Key::End, m(false, false), x),
             Some(GuiKeyAction::Action(ActionKey::FieldEnd))
         );
+    }
+
+    #[test]
+    fn test_new_window_shortcut() {
+        let cmd = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+        let cmd_shift = Modifiers {
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_only = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        for preset in KeyboardPreset::ALL {
+            assert_eq!(
+                translate_key_event(Key::N, cmd, preset),
+                Some(GuiKeyAction::NewWindow)
+            );
+            assert_eq!(translate_key_event(Key::N, cmd_shift, preset), None);
+            assert_eq!(translate_key_event(Key::N, ctrl_only, preset), None);
+            assert_eq!(translate_key_event(Key::N, Modifiers::NONE, preset), None);
+        }
+    }
+
+    #[test]
+    fn test_tab_shortcuts_do_not_conflict_with_3270_keys() {
+        let cmd = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+        let cmd_shift = Modifiers {
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_only = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let alt_only = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+
+        for preset in KeyboardPreset::ALL {
+            assert_eq!(
+                translate_key_event(Key::T, cmd, preset),
+                Some(GuiKeyAction::NewTab)
+            );
+            assert_eq!(
+                translate_key_event(Key::W, cmd, preset),
+                Some(GuiKeyAction::CloseTab)
+            );
+            assert_eq!(
+                translate_key_event(Key::Num1, cmd, preset),
+                Some(GuiKeyAction::SelectTab(0))
+            );
+            assert_eq!(
+                translate_key_event(Key::Num9, cmd, preset),
+                Some(GuiKeyAction::SelectTab(8))
+            );
+            assert_eq!(
+                translate_key_event(Key::Tab, ctrl_only, preset),
+                Some(GuiKeyAction::NextTab)
+            );
+            assert_eq!(
+                translate_key_event(Key::Tab, ctrl_shift, preset),
+                Some(GuiKeyAction::PrevTab)
+            );
+            assert_eq!(
+                translate_key_event(Key::OpenBracket, cmd_shift, preset),
+                Some(GuiKeyAction::PrevTab)
+            );
+            assert_eq!(
+                translate_key_event(Key::CloseBracket, cmd_shift, preset),
+                Some(GuiKeyAction::NextTab)
+            );
+            // Alt+1..3 stay PA1..PA3.
+            assert_eq!(
+                translate_key_event(Key::Num1, alt_only, preset),
+                Some(GuiKeyAction::Aid(AidKey::PA1))
+            );
+        }
     }
 }

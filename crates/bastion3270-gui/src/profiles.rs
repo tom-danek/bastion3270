@@ -182,6 +182,11 @@ impl ProfileCatalog {
         self.profiles.get_mut(self.selected_index)
     }
 
+    /// Returns a mutable reference to the [`SavedProfile`] at `index`, if in bounds.
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut SavedProfile> {
+        self.profiles.get_mut(index)
+    }
+
     /// Validates and adds a new [`SavedProfile`] to the catalog, selecting it.
     ///
     /// # Errors

@@ -24,8 +24,10 @@ pub struct ConnectionInfo {
 /// Manages the background Tokio runtime and active [`SessionHandle`] for the GUI.
 #[derive(Debug)]
 pub struct GuiSessionBridge {
-    /// Owned Tokio runtime when running as a standalone desktop binary (`None` if attached to an existing runtime).
-    owned_runtime: Option<Runtime>,
+    /// Owned Tokio runtime when running as a standalone desktop binary (`None` if attached to an
+    /// existing runtime). Shared across sibling tab bridges via `Arc` so closing one tab never
+    /// tears down the runtime while other tabs are still open.
+    owned_runtime: Option<Arc<Runtime>>,
     /// Handle to the active Tokio runtime.
     rt_handle: Handle,
     /// Shared slot containing the active [`SessionHandle`] once TCP/TLS connect succeeds.
@@ -63,13 +65,27 @@ impl GuiSessionBridge {
                 .map_err(NetError::Io)?;
             let handle = rt.handle().clone();
             Ok(Self {
-                owned_runtime: Some(rt),
+                owned_runtime: Some(Arc::new(rt)),
                 rt_handle: handle,
                 active_handle: Arc::new(Mutex::new(None)),
                 event_rx: None,
                 refused_certificate: Arc::default(),
                 connection_info: Arc::default(),
             })
+        }
+    }
+
+    /// Creates a fresh, disconnected [`GuiSessionBridge`] for another tab that shares this
+    /// bridge's Tokio runtime instead of spawning a second thread pool.
+    #[must_use]
+    pub fn new_sibling(&self) -> Self {
+        Self {
+            owned_runtime: self.owned_runtime.as_ref().map(Arc::clone),
+            rt_handle: self.rt_handle.clone(),
+            active_handle: Arc::new(Mutex::new(None)),
+            event_rx: None,
+            refused_certificate: Arc::default(),
+            connection_info: Arc::default(),
         }
     }
 
@@ -271,7 +287,9 @@ impl Drop for GuiSessionBridge {
     fn drop(&mut self) {
         self.disconnect();
         if let Some(rt) = self.owned_runtime.take() {
-            rt.shutdown_background();
+            if let Ok(rt) = Arc::try_unwrap(rt) {
+                rt.shutdown_background();
+            }
         }
     }
 }

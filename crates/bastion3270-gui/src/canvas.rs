@@ -203,13 +203,33 @@ pub fn font_size_for_resize(
 /// - Active operator cursor (`Block`, `Underscore`, `VerticalBar`).
 /// - Mouse click-to-position-cursor (`ActionKey::MoveCursor { row, col }`).
 /// - Mouse drag to select a rectangle (`selection` is highlighted).
-#[allow(clippy::too_many_lines)]
 pub fn render_terminal_canvas(
     ui: &mut Ui,
     screen: &SafeScreenView,
     theme: &TerminalTheme,
     blink_phase_off: bool,
     selection: Option<Selection>,
+) -> CanvasInteraction {
+    render_terminal_canvas_with_id(
+        ui,
+        screen,
+        theme,
+        blink_phase_off,
+        selection,
+        egui::Id::unique(TERMINAL_CANVAS_ID),
+    )
+}
+
+/// Renders the 3270 presentation space using an explicit `canvas_id` so multiple in-process
+/// windows each have an independent interactive focus target.
+#[allow(clippy::too_many_lines)]
+pub fn render_terminal_canvas_with_id(
+    ui: &mut Ui,
+    screen: &SafeScreenView,
+    theme: &TerminalTheme,
+    blink_phase_off: bool,
+    selection: Option<Selection>,
+    canvas_id: egui::Id,
 ) -> CanvasInteraction {
     let font_id = FontId::new(theme.font_size_pt, FontFamily::Monospace);
     let (cell_width, cell_height) = measure_cell_size(ui, theme.font_size_pt);
@@ -221,7 +241,6 @@ pub fn render_terminal_canvas(
         cell_height * f32::from(rows) + 8.0,
     );
 
-    let canvas_id = egui::Id::unique(TERMINAL_CANVAS_ID);
     let (_, rect) = ui.allocate_space(desired_size);
     let response = ui.interact(rect, canvas_id, Sense::click_and_drag());
     let painter = ui.painter_at(rect);

@@ -186,6 +186,10 @@ bar:
 
 | Function | Keys |
 |---|---|
+| New tab / close tab | Ctrl+T / Ctrl+W (⌘T / ⌘W on macOS) |
+| Select tab 1–9 | Ctrl+1…9 (⌘1…9 on macOS) |
+| Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab (⌘⇧] / ⌘⇧[ on macOS) |
+| New window | Ctrl+N (⌘N on macOS) |
 | Reset | Ctrl+R |
 | Clear | Ctrl+L, Alt+C |
 | Erase EOF / Erase Input | Ctrl+E / Ctrl+U |
