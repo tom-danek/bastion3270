@@ -1,6 +1,7 @@
 //! Main `Bastion3270GuiApp` Desktop Application State, Panels, Keypad Toolbar, and `eframe::App` Implementation.
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bastion3270_core::{ActionKey, AidKey, AttentionKey, KeyboardState, SafeScreenView};
@@ -14,6 +15,7 @@ use crate::bridge::GuiSessionBridge;
 use crate::canvas::{
     desired_canvas_size, font_size_for_resize, render_terminal_canvas_with_id, TERMINAL_CANVAS_ID,
 };
+use crate::instance::OpenRequest;
 use crate::keymap::{translate_key_event, translate_text_input, GuiKeyAction, KeyboardPreset};
 use crate::message::{MessageLevel, StatusMessage};
 use crate::oia::{render_oia_bar, OiaStatusModel};
@@ -133,6 +135,12 @@ pub struct Bastion3270GuiApp {
     /// Set when the user explicitly chose **Session → Quit** so closing the root viewport exits
     /// the whole application even when secondary windows are open.
     quitting: bool,
+    /// Incoming single-instance open requests from secondary CLI invocations (root window only).
+    external_requests: Option<mpsc::Receiver<OpenRequest>>,
+    /// Set when a single-instance `--tab` request wants the root window brought to the front.
+    focus_root_requested: bool,
+    /// Last title sent to this viewport via `ViewportCommand::Title`, to avoid redundant commands.
+    last_window_title: String,
     /// Timestamp when the last audible/visual alarm (`WCC sound_alarm`) was triggered.
     alarm_until: Option<Instant>,
     /// Start instant used to compute the 500ms blink phase.
@@ -205,6 +213,9 @@ impl Bastion3270GuiApp {
             catalog_generation: 0,
             window_requests: WindowRequests::default(),
             quitting: false,
+            external_requests: None,
+            focus_root_requested: false,
+            last_window_title: String::new(),
             alarm_until: None,
             start_instant: Instant::now(),
             selection: None,
@@ -267,6 +278,9 @@ impl Bastion3270GuiApp {
             catalog_generation: self.catalog_generation,
             window_requests: WindowRequests::default(),
             quitting: false,
+            external_requests: None,
+            focus_root_requested: false,
+            last_window_title: String::new(),
             alarm_until: None,
             start_instant: Instant::now(),
             selection: None,
@@ -282,6 +296,89 @@ impl Bastion3270GuiApp {
         };
         win.sync_preferences_from_selected_profile();
         win
+    }
+
+    /// Attaches a receiver for single-instance [`OpenRequest`]s forwarded from secondary CLI
+    /// invocations (e.g. macOS Dock launchers).
+    #[must_use]
+    pub fn with_open_requests(mut self, rx: mpsc::Receiver<OpenRequest>) -> Self {
+        self.external_requests = Some(rx);
+        self
+    }
+
+    /// Selects a saved profile by name (exact match first, then trimmed ASCII case-insensitive),
+    /// syncing UI preferences immediately. Shows a warning and returns `false` if not found.
+    pub fn select_profile_by_name(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        let found = self
+            .catalog
+            .profiles()
+            .iter()
+            .position(|p| p.name == name)
+            .or_else(|| {
+                self.catalog
+                    .profiles()
+                    .iter()
+                    .position(|p| p.name.trim().eq_ignore_ascii_case(trimmed))
+            });
+        if let Some(idx) = found {
+            if self.catalog.select(idx) {
+                self.sync_preferences_from_selected_profile();
+                return true;
+            }
+        }
+        self.status_message = Some(StatusMessage::warning(format!(
+            "Profile '{name}' not found."
+        )));
+        false
+    }
+
+    /// Applies an [`OpenRequest`] received over local IPC (or programmatically), opening either a
+    /// new tab in the root window or a new in-process native window and optionally connecting.
+    pub fn handle_open_request(&mut self, req: &OpenRequest) {
+        if req.in_tab {
+            if self.new_tab() {
+                let can_connect = match req.profile.as_deref() {
+                    Some(name) => self.select_profile_by_name(name),
+                    None => true,
+                };
+                if req.connect && can_connect {
+                    self.connect_selected_profile();
+                }
+            }
+            self.focus_root_requested = true;
+            return;
+        }
+
+        if self.open_new_window() {
+            if let Some(win) = self.secondary_windows.last_mut() {
+                let can_connect = match req.profile.as_deref() {
+                    Some(name) => win.app.select_profile_by_name(name),
+                    None => true,
+                };
+                if req.connect && can_connect {
+                    win.app.connect_selected_profile();
+                }
+            }
+        }
+    }
+
+    /// Human-readable OS window title reflecting the active tab's profile (and assigned LU).
+    #[must_use]
+    pub fn window_title(&self) -> String {
+        let name = self
+            .catalog
+            .selected()
+            .map(|p| p.name.trim())
+            .filter(|n| !n.is_empty());
+        match (
+            name,
+            self.oia.assigned_lu.as_deref().filter(|l| !l.is_empty()),
+        ) {
+            (Some(profile), Some(lu)) => format!("{profile} [{lu}] — bastion3270"),
+            (Some(profile), None) => format!("{profile} — bastion3270"),
+            (None, _) => "bastion3270 — TN3270/TN3270E Client".to_owned(),
+        }
     }
 
     /// Total number of open native OS windows in this application instance (always at least `1`).
@@ -744,6 +841,16 @@ impl Bastion3270GuiApp {
             total += win.app.process_session_events();
         }
 
+        if let Some(rx) = &self.external_requests {
+            let mut pending = Vec::new();
+            while let Ok(req) = rx.try_recv() {
+                pending.push(req);
+            }
+            for req in pending {
+                self.handle_open_request(&req);
+            }
+        }
+
         total
     }
 
@@ -815,6 +922,11 @@ impl Bastion3270GuiApp {
             self.promote_first_secondary_window(&ctx);
         }
 
+        if self.window_id == 0 && self.focus_root_requested {
+            self.focus_root_requested = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         self.render_window_contents(ui);
 
         if self.window_id == 0 {
@@ -827,6 +939,12 @@ impl Bastion3270GuiApp {
     fn render_window_contents(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+
+        let title = self.window_title();
+        if title != self.last_window_title {
+            ui.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_window_title = title;
+        }
 
         // Intercept hardware keyboard input (especially Tab / Shift+Tab, Enter, PF keys, and text)
         // BEFORE rendering any GUI buttons or panels so `egui`'s built-in widget focus navigation
@@ -1010,7 +1128,7 @@ impl Bastion3270GuiApp {
 
             let vp_id = win.viewport_id();
             let mut builder = egui::ViewportBuilder::default()
-                .with_title("bastion3270 — TN3270/TN3270E Client")
+                .with_title(win.app.window_title())
                 .with_app_id(crate::icon::APP_ID)
                 .with_inner_size([1024.0, 680.0])
                 .with_min_inner_size([400.0, 280.0]);
@@ -2241,6 +2359,58 @@ mod tests {
         // Headless render with multiple in-process windows succeeds cleanly.
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.render_ui(ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn open_request_selects_profile_in_new_window_or_tab_and_updates_title() {
+        let mut app = Bastion3270GuiApp::new().expect("gui app");
+        let mut second = SavedProfile::hercules_tk4_preset();
+        second.name = "KB1A".to_owned();
+        app.catalog.add_profile(second).expect("add KB1A");
+        app.catalog.select(0);
+
+        // Case-insensitive match works and updates window title.
+        assert!(app.select_profile_by_name("kb1a"));
+        assert_eq!(app.window_title(), "KB1A — bastion3270");
+        app.oia.assigned_lu = Some("LU01".to_owned());
+        assert_eq!(app.window_title(), "KB1A [LU01] — bastion3270");
+
+        // Missing profile sets a warning and does not switch away.
+        assert!(!app.select_profile_by_name("NO_SUCH_LPAR"));
+        assert!(app.status_message.is_some());
+        assert_eq!(
+            app.catalog.selected().map(|p| p.name.as_str()),
+            Some("KB1A")
+        );
+
+        // Open request without `in_tab` opens a new in-process window targeting that profile.
+        app.handle_open_request(&OpenRequest {
+            profile: Some("Hercules MVS 3.8j (TK4-)".to_owned()),
+            connect: false,
+            in_tab: false,
+        });
+        assert_eq!(app.window_count(), 2);
+        assert_eq!(
+            app.secondary_windows
+                .last()
+                .expect("new window")
+                .app
+                .window_title(),
+            "Hercules MVS 3.8j (TK4-) — bastion3270"
+        );
+
+        // Open request with `in_tab` opens a new tab in the root window.
+        app.handle_open_request(&OpenRequest {
+            profile: Some("KB1A".to_owned()),
+            connect: false,
+            in_tab: true,
+        });
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(
+            app.catalog.selected().map(|p| p.name.as_str()),
+            Some("KB1A")
+        );
     }
 
     #[test]

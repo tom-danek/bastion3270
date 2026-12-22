@@ -14,6 +14,8 @@
 //! - [`storage`]: Per-user file locations (profiles, log) and the automatically saved profile catalog.
 //! - [`bridge`]: Non-blocking asynchronous Tokio runtime bridge for [`bastion3270_net::SessionCoordinator`].
 //! - [`icon`]: the application icon (the same as the web client's) and the application id.
+//! - [`instance`]: local single-instance Unix socket IPC so launcher shortcuts open windows/tabs
+//!   inside the running process.
 //! - [`app`]: Top-level [`Bastion3270GuiApp`] implementing [`eframe::App`].
 
 #![forbid(unsafe_code)]
@@ -26,6 +28,7 @@ pub mod app;
 pub mod bridge;
 pub mod canvas;
 pub mod icon;
+pub mod instance;
 pub mod keymap;
 pub mod message;
 pub mod oia;

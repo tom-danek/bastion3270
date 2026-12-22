@@ -15,6 +15,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("app.rs", include_str!("../src/app.rs")),
     ("bridge.rs", include_str!("../src/bridge.rs")),
     ("canvas.rs", include_str!("../src/canvas.rs")),
+    ("instance.rs", include_str!("../src/instance.rs")),
     ("keymap.rs", include_str!("../src/keymap.rs")),
     ("main.rs", include_str!("../src/main.rs")),
     ("message.rs", include_str!("../src/message.rs")),

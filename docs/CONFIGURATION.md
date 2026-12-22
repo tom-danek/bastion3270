@@ -189,8 +189,14 @@ A refused certificate is reported with the reason, issuer, validity, names and S
 
 The desktop client keeps its profiles in `profiles.toml` in the per-user configuration
 directory (Linux `~/.config/bastion3270/`, Windows `%APPDATA%\bastion3270\`, macOS
-`~/Library/Application Support/bastion3270/`); Help → About shows the path. Another file can
-be given with `--profiles <file>`.
+`~/Library/Application Support/bastion3270/`); Help → About shows the path. Command-line
+options:
+
+* `--profiles <file>` — use another profile file;
+* `--profile <name>` — select a saved profile on start (or in the newly opened window/tab);
+* `--connect` — connect the selected profile immediately;
+* `--tab` — when forwarding to an already-running instance on macOS/Linux, open a new tab
+  instead of a new window.
 
 The profile manager (**Profiles…** in the toolbar or the Session menu) opens in a window of
 its own: the list of profiles on the left, the settings of the chosen one on the right.
